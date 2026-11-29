@@ -1,242 +1,224 @@
-// The world: every body, spring and particle the game owns, plus spawning,
-// explosions, undo snapshots and the challenge bookkeeping.
-import { WORLD } from './config.js';
-import { makeBody, makeSpring, stepWorld } from './physics.js';
-import { createRandom } from './random.js';
+// Tumbleworks — the world: everything that exists in the sandbox.
+// Owns the body/spring/pin lists, the undo stack, explosions and the
+// spawn helpers the tools and scenes share.
 
-export function createWorld(seed) {
-  const world = {
-    seed,
-    rng: createRandom(seed),
+import { GRAVITY, GROUND_Y, MOTOR, SAND_CAP, STAGE_W } from './config.js';
+import { makeBox, makeCircle, stepWorld } from './physics.js';
+
+export function createWorld() {
+  return {
     bodies: [],
     springs: [],
+    pins: [],
     particles: [],
-    gravity: WORLD.gravity,
+    gravity: GRAVITY,
     gravityScale: 1,
     wind: 0,
     time: 0,
-    paused: false,
-    speed: 1,
-    grab: null,
-    stats: { spawned: 0, broken: 0, explosions: 0 },
-    challenge: null, // { id, state, startedAt, partsUsed, bombsUsed, won, stars }
-    message: null, // { text, until }
-    shake: 0,
+    motorRamp: MOTOR.ramp,
+    motorGain: MOTOR.gain,
     undoStack: [],
+    // How many parts the player has placed in the active challenge.
+    partsUsed: 0,
+    // A short-lived shockwave ring drawn after a bomb goes off.
+    blasts: [],
   };
-  addGround(world);
-  return world;
 }
 
-export function addGround(world) {
-  const ground = makeBody({ shape: 'box', x: WORLD.width / 2, y: WORLD.groundY + 50, w: WORLD.width + 400, h: 100, static: true, material: 'stone' });
-  ground.color = '#5d6b57';
-  ground.edge = '#46523f';
-  world.bodies.push(ground);
-  // Side walls, invisible-ish but solid (kept thin so the playfield reads open).
-  world.bodies.push(makeBody({ shape: 'box', x: -20, y: WORLD.height / 2, w: 40, h: WORLD.height * 2, static: true, material: 'stone' }));
-  world.bodies.push(makeBody({ shape: 'box', x: WORLD.width + 20, y: WORLD.height / 2, w: 40, h: WORLD.height * 2, static: true, material: 'stone' }));
-}
-
-export function snapshot(world) {
-  world.undoStack.push(JSON.stringify({
-    bodies: world.bodies.filter((b) => !b.static).map((b) => ({ ...b })),
-    springs: world.springs.map((s) => ({
-      a: s.a ? s.a.id : null, b: s.b ? s.b.id : null, ax: s.ax, ay: s.ay, bx: s.bx, by: s.by,
-      rest: s.rest, stiff: s.stiff, damp: s.damp, breakForce: s.breakForce, pin: s.pin,
-      anchorX: s.anchorX, anchorY: s.anchorY,
-    })),
-  }));
-  if (world.undoStack.length > 24) world.undoStack.shift();
-}
-
-export function undo(world) {
-  const raw = world.undoStack.pop();
-  if (!raw) return false;
-  const data = JSON.parse(raw);
-  const byId = new Map();
-  world.bodies = world.bodies.filter((b) => b.static);
-  for (const saved of data.bodies) {
-    const b = makeBody({ shape: saved.shape, x: saved.x, y: saved.y, angle: saved.angle, material: saved.material, r: saved.r, w: saved.w, h: saved.h, motor: saved.motor, isGold: saved.isGold, isSand: saved.isSand, static: saved.static });
-    b.id = saved.id; b.vx = saved.vx; b.vy = saved.vy; b.angVel = saved.angVel;
-    b.color = saved.color; b.edge = saved.edge;
-    world.bodies.push(b);
-    byId.set(b.id, b);
-  }
-  world.springs = [];
-  for (const s of data.springs) {
-    const a = s.a ? byId.get(s.a) : null;
-    const b = s.b ? byId.get(s.b) : null;
-    if (s.pin) world.springs.push(makeSpring(a, null, s.ax, s.ay, 0, 0, { pin: true, anchorX: s.anchorX, anchorY: s.anchorY, rest: s.rest, stiff: s.stiff, damp: s.damp, breakForce: s.breakForce }));
-    else if (a && b) world.springs.push(makeSpring(a, b, s.ax, s.ay, s.bx, s.by, { rest: s.rest, stiff: s.stiff, damp: s.damp, breakForce: s.breakForce }));
-  }
-  return true;
-}
-
-export function clearDynamic(world) {
-  snapshot(world);
-  world.bodies = world.bodies.filter((b) => b.static);
-  world.springs = [];
-  world.particles = [];
-  world.grab = null;
-}
-
-export function spawnBody(world, opts) {
-  if (world.bodies.filter((b) => !b.static).length >= WORLD.maxBodies) return null;
-  const body = makeBody(opts);
-  body.born = world.time;
+export function addBody(world, body) {
   world.bodies.push(body);
-  world.stats.spawned++;
-  if (world.challenge && !world.challenge.won) world.challenge.partsUsed++;
   return body;
 }
 
-export function spawnSand(world, x, y) {
-  const grains = world.bodies.filter((b) => b.isSand).length;
-  if (grains >= WORLD.maxSand) return;
-  const body = spawnBody(world, { shape: 'circle', x: x + world.rng.range(-6, 6), y: y + world.rng.range(-6, 6), r: world.rng.range(3, 5.5), material: 'stone', isSand: true });
-  if (body) { body.color = '#e8c97a'; body.edge = '#b89a4e'; body.restitution = 0.05; body.friction = 0.95; }
+export function addGround(world, x0, x1, topY, tag = 'ground') {
+  const w = x1 - x0;
+  const h = 120;
+  const ground = makeBox(x0 + w / 2, topY + h / 2, w, h, {
+    static: true,
+    material: 'stone',
+    color: '#6f7d5a',
+    edge: '#4c573d',
+    tag,
+  });
+  world.bodies.push(ground);
+  return ground;
 }
 
-export function makeSpringInWorld(world, a, b, ax, ay, bx, by, opts = {}) {
-  if (world.springs.length >= WORLD.maxSprings) return null;
-  const s = makeSpring(a, b, ax, ay, bx, by, opts);
-  world.springs.push(s);
-  return s;
-}
-
-export function pinBody(world, body, x, y) {
-  if (world.springs.length >= WORLD.maxSprings) return null;
-  // Local offset of the clicked point on the body.
-  const c = Math.cos(-body.angle), s = Math.sin(-body.angle);
-  const dx = x - body.x, dy = y - body.y;
-  const lx = dx * c - dy * s, ly = dx * s + dy * c;
-  const spring = makeSpring(body, null, lx, ly, 0, 0, { pin: true, anchorX: x, anchorY: y, rest: 0, stiff: 2600, damp: 30 });
-  world.springs.push(spring);
-  return spring;
+// The flat floor most scenes stand on.
+export function addFlatGround(world) {
+  return addGround(world, -80, STAGE_W + 80, GROUND_Y, 'ground');
 }
 
 export function removeBody(world, body) {
-  world.bodies = world.bodies.filter((b) => b !== body);
+  body.dead = true;
   world.springs = world.springs.filter((s) => s.a !== body && s.b !== body);
-  if (world.grab && world.grab.body === body) world.grab = null;
+  world.pins = world.pins.filter((p) => p.body !== body);
 }
 
-export function removeSpring(world, spring) {
-  world.springs = world.springs.filter((s) => s !== spring);
-}
-
-export function explode(world, x, y, power = 1) {
-  const R = 260 * power;
+// Keep only the static scenery: clear every body the player (or a scene
+// loader) spawned as a prop.
+export function clearDynamic(world) {
   for (const b of world.bodies) {
-    if (b.static) continue;
-    const dx = b.x - x, dy = b.y - y;
-    const d = Math.hypot(dx, dy);
-    if (d < R) {
-      const f = (1 - d / R) * 1500 * power;
-      const nx = d === 0 ? 0 : dx / d, ny = d === 0 ? -1 : dy / d;
-      b.vx += nx * f * b.invMass * 8;
-      b.vy += (ny * f - 260 * power) * b.invMass * 8;
-      b.angVel += (world.rng.next() - 0.5) * 14;
-    }
+    if (!b.static) b.dead = true;
   }
-  // Nearby springs snap.
-  for (const s of [...world.springs]) {
-    const { ax, ay } = { ax: s.a ? s.a.x : s.ax, ay: s.a ? s.a.y : s.ay };
-    if (Math.hypot(ax - x, ay - y) < R * 0.7) removeSpring(world, s);
-  }
-  world.stats.explosions++;
-  world.shake = Math.min(26, 10 + 16 * power);
-  spawnBurst(world, x, y, power);
+  world.springs = [];
+  world.pins = [];
+  world.particles = [];
+  world.blasts = [];
 }
 
-export function spawnBurst(world, x, y, power) {
-  for (let i = 0; i < 46 * power; i++) {
-    const a = world.rng.range(0, Math.PI * 2);
-    const sp = world.rng.range(60, 520 * power);
-    world.particles.push({
-      kind: i % 3 === 0 ? 'spark' : 'smoke',
-      x, y,
-      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 120,
-      life: world.rng.range(0.35, 1.1), maxLife: 1.1,
-      size: world.rng.range(2, 7),
-      color: i % 3 === 0 ? '#ffb347' : '#8a8f98',
+// ---------------------------------------------------------------- undo
+
+function snapshotOf(world) {
+  return JSON.stringify({
+    bodies: world.bodies.map((b) => ({
+      id: b.id,
+      shape: b.shape, x: b.x, y: b.y, vx: b.vx, vy: b.vy, angle: b.angle, av: b.av,
+      w: b.w, h: b.h, r: b.r, static: b.static, material: b.material, density: b.density,
+      friction: b.friction, rest: b.rest, color: b.color, edge: b.edge, tag: b.tag,
+      isGold: b.isGold, motor: b.motor,
+    })),
+    springs: world.springs.map((s) => ({
+      a: s.a.id, b: s.b.id, ax: s.ax, ay: s.ay, bx: s.bx, by: s.by,
+      rest: s.rest, stiff: s.stiff, damp: s.damp, breakForce: s.breakForce,
+    })),
+    pins: world.pins.map((p) => ({
+      body: p.body.id, lx: p.lx, ly: p.ly, x: p.x, y: p.y,
+      stiff: p.stiff, breakForce: p.breakForce,
+    })),
+    partsUsed: world.partsUsed,
+  });
+}
+
+export function pushUndo(world) {
+  world.undoStack.push(snapshotOf(world));
+  if (world.undoStack.length > 50) world.undoStack.shift();
+}
+
+export function undo(world) {
+  const snap = world.undoStack.pop();
+  if (!snap) return false;
+  const data = JSON.parse(snap);
+  const byId = new Map();
+  world.bodies = data.bodies.map((d) => {
+    const b = d.shape === 'circle'
+      ? makeCircle(d.x, d.y, d.r, { static: d.static, material: d.material, density: d.density, friction: d.friction, rest: d.rest, color: d.color, edge: d.edge, tag: d.tag, isGold: d.isGold, motor: d.motor })
+      : makeBox(d.x, d.y, d.w, d.h, { static: d.static, material: d.material, density: d.density, friction: d.friction, rest: d.rest, color: d.color, edge: d.edge, tag: d.tag, isGold: d.isGold, motor: d.motor, angle: d.angle });
+    b.vx = d.vx;
+    b.vy = d.vy;
+    b.av = d.av;
+    b.id = d.id;
+    byId.set(d.id, b);
+    return b;
+  });
+  // Springs and pins reference bodies by id; rebuild them against the
+  // restored bodies (a snapshot that names a missing body drops the link).
+  world.springs = [];
+  for (const s of data.springs) {
+    const a = byId.get(s.a);
+    const b = byId.get(s.b);
+    if (!a || !b) continue;
+    world.springs.push({
+      kind: 'spring', a, b, ax: s.ax, ay: s.ay, bx: s.bx, by: s.by,
+      rest: s.rest, stiff: s.stiff, damp: s.damp, breakForce: s.breakForce,
+      broken: false, color: '#e8e0c8',
     });
   }
-  world.particles.push({ kind: 'ring', x, y, vx: 0, vy: 0, life: 0.45, maxLife: 0.45, size: 12, color: '#ffd27a' });
-}
-
-export function spawnImpactDust(world, x, y, strength) {
-  const n = Math.min(10, Math.floor(strength / 130));
-  for (let i = 0; i < n; i++) {
-    world.particles.push({
-      kind: 'dust', x, y,
-      vx: world.rng.range(-90, 90), vy: world.rng.range(-160, -20),
-      life: world.rng.range(0.3, 0.7), maxLife: 0.7,
-      size: world.rng.range(2, 5), color: '#cbb98f',
+  world.pins = [];
+  for (const p of data.pins) {
+    const body = byId.get(p.body);
+    if (!body) continue;
+    world.pins.push({
+      kind: 'pin', body, lx: p.lx, ly: p.ly, x: p.x, y: p.y,
+      stiff: p.stiff, breakForce: p.breakForce, broken: false,
     });
   }
+  world.partsUsed = data.partsUsed;
+  world.particles = [];
+  world.blasts = [];
+  return true;
 }
 
-export function stepParticles(world, dt) {
-  for (const p of world.particles) {
-    p.life -= dt;
-    p.x += p.vx * dt; p.y += p.vy * dt;
-    if (p.kind !== 'ring') { p.vy += 500 * dt; p.vx *= 0.98; }
-    else p.size += 620 * dt;
-  }
-  world.particles = world.particles.filter((p) => p.life > 0);
-  if (world.particles.length > 700) world.particles.splice(0, world.particles.length - 700);
-}
+// ---------------------------------------------------------------- stepping
 
 export function step(world, dt) {
-  const events = { impacts: [], fellOut: [], brokenSprings: [] };
-  stepWorld(world, dt, events);
-  for (const hit of events.impacts) spawnImpactDust(world, hit.x, hit.y, hit.strength);
-  for (const s of events.brokenSprings) {
-    removeSpring(world, s);
-    world.stats.broken++;
+  stepWorld(world, dt);
+  for (const blast of world.blasts) blast.life -= dt;
+  world.blasts = world.blasts.filter((b) => b.life > 0);
+}
+
+// ---------------------------------------------------------------- explosion
+
+export function detonate(world, x, y, radius = 170, power = 950) {
+  world.blasts.push({ x, y, radius, life: 0.55, maxLife: 0.55 });
+  for (let i = 0; i < 26; i++) {
+    const a = (i / 26) * Math.PI * 2;
+    const speed = 120 + Math.random() * 260;
+    world.particles.push({
+      x, y,
+      vx: Math.cos(a) * speed,
+      vy: Math.sin(a) * speed - 60,
+      life: 0.5 + Math.random() * 0.4,
+      kind: 'spark',
+    });
   }
-  for (const b of events.fellOut) removeBody(world, b);
-  stepParticles(world, dt);
-  world.time += dt;
-  if (world.shake > 0) world.shake = Math.max(0, world.shake - dt * 34);
-  return events;
-}
-
-export function bodyAt(world, x, y) {
-  // Topmost dynamic body under the point (search from the end: newest on top).
-  for (let i = world.bodies.length - 1; i >= 0; i--) {
-    const b = world.bodies[i];
-    if (b.static) continue;
-    if (b.shape === 'circle') {
-      if (Math.hypot(x - b.x, y - b.y) <= b.r + 4) return b;
-    } else {
-      const c = Math.cos(-b.angle), s = Math.sin(-b.angle);
-      const dx = x - b.x, dy = y - b.y;
-      const lx = dx * c - dy * s, ly = dx * s + dy * c;
-      if (Math.abs(lx) <= b.w / 2 + 4 && Math.abs(ly) <= b.h / 2 + 4) return b;
-    }
+  for (const b of world.bodies) {
+    if (b.static || b.dead) continue;
+    const dx = b.x - x;
+    const dy = b.y - y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > radius) continue;
+    const falloff = 1 - dist / radius;
+    const nx = dist > 0.001 ? dx / dist : 0;
+    const ny = dist > 0.001 ? dy / dist : -1;
+    const kick = power * falloff;
+    b.vx += nx * kick;
+    b.vy += (ny - 0.45) * kick;
+    b.av += (Math.random() - 0.5) * 14 * falloff;
   }
-  return null;
 }
 
-export function springAt(world, x, y) {
-  for (let i = world.springs.length - 1; i >= 0; i--) {
-    const s = world.springs[i];
-    const { ax, ay, bx, by } = springEndpointsOf(s);
-    const mx = (ax + bx) / 2, my = (ay + by) / 2;
-    if (Math.hypot(x - mx, y - my) < 16) return s;
-  }
-  return null;
+// ---------------------------------------------------------------- spawns
+
+export function spawnBall(world, x, y, opts = {}) {
+  return addBody(world, makeCircle(x, y, opts.r || 18, {
+    material: opts.material || 'rubber',
+    density: opts.density,
+    isGold: opts.isGold || false,
+    tag: opts.tag || 'ball',
+  }));
 }
 
-import { springEndpoints as springEndpointsOf } from './physics.js';
-
-export function showMessage(world, text, seconds = 3) {
-  world.message = { text, until: world.time + seconds };
+export function spawnBox(world, x, y, w = 44, h = 44, opts = {}) {
+  return addBody(world, makeBox(x, y, w, h, {
+    material: opts.material || 'wood',
+    angle: opts.angle || 0,
+    tag: opts.tag || 'box',
+  }));
 }
 
-export function dynamicCount(world) {
-  return world.bodies.filter((b) => !b.static).length;
+export function spawnWheel(world, x, y, opts = {}) {
+  return addBody(world, makeCircle(x, y, opts.r || 20, {
+    material: 'rubber',
+    motor: opts.motor !== undefined ? opts.motor : 6,
+    tag: opts.tag || 'wheel',
+  }));
+}
+
+export function spawnSand(world, x, y) {
+  const grains = world.bodies.filter((b) => b.material === 'sand' && !b.dead).length;
+  if (grains >= SAND_CAP) return null;
+  return addBody(world, makeCircle(x + (Math.random() - 0.5) * 6, y + (Math.random() - 0.5) * 6, 3, {
+    material: 'sand',
+    tag: 'sand',
+  }));
+}
+
+export function goldBall(world) {
+  return world.bodies.find((b) => b.isGold && !b.dead);
+}
+
+// A body is "settled" when it is barely moving — used by the win checks.
+export function isSettled(b) {
+  return Math.hypot(b.vx, b.vy) < 12 && Math.abs(b.av) < 0.4;
 }

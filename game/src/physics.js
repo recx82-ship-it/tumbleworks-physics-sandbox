@@ -1,319 +1,492 @@
-// Tumbleworks physics: small rigid-body engine for circles and oriented boxes.
-// Fixed 1/60 s steps, sequential impulses, a few solver passes. No dependencies.
-import { MATERIALS, WORLD } from './config.js';
+// Tumbleworks — the physics engine.
+// Circle and box rigid bodies, SAT collision, impulse resolution with
+// friction, positional spring constraints, pins and motor wheels.
+// Written from scratch for this game; no physics library is used.
+
+import { GRAVITY, MATERIALS } from './config.js';
 
 let nextId = 1;
 
-export function makeBody(opts) {
-  const mat = MATERIALS[opts.material ?? 'wood'];
-  const body = {
-    id: nextId++,
-    shape: opts.shape, // 'circle' | 'box'
-    x: opts.x, y: opts.y,
-    vx: 0, vy: 0,
-    angle: opts.angle ?? 0, angVel: 0,
-    static: !!opts.static,
-    material: opts.material ?? 'wood',
-    color: opts.color ?? mat.color,
-    edge: mat.edge,
-    restitution: opts.restitution ?? mat.restitution,
-    friction: opts.friction ?? mat.friction,
-    motor: opts.motor ?? 0, // target angular velocity for motor wheels
-    isGold: !!opts.isGold,
-    isSand: !!opts.isSand,
-    r: opts.r ?? 0,
-    w: opts.w ?? 0, h: opts.h ?? 0,
-    mass: 1, invMass: 1, inertia: 1, invInertia: 1,
-    born: 0,
-  };
+// ---------------------------------------------------------------- bodies
+
+function finishBody(body, opts) {
+  const mat = MATERIALS[opts.material || 'wood'];
+  body.id = nextId++;
+  body.material = opts.material || 'wood';
+  body.density = opts.density !== undefined ? opts.density : mat.density;
+  body.friction = opts.friction !== undefined ? opts.friction : mat.friction;
+  body.rest = opts.rest !== undefined ? opts.rest : mat.bounce;
+  body.color = opts.color || mat.color;
+  body.edge = opts.edge || mat.edge;
+  body.static = !!opts.static;
+  body.tag = opts.tag || '';
+  body.isGold = !!opts.isGold;
+  body.motor = opts.motor !== undefined ? opts.motor : null;
+  body.dead = false;
   if (body.shape === 'circle') {
-    const area = Math.PI * body.r * body.r;
-    body.mass = Math.max(0.2, area * 0.004 * mat.density);
-    body.inertia = 0.5 * body.mass * body.r * body.r;
+    body.mass = body.static ? Infinity : body.density * Math.PI * body.r * body.r * 0.001;
+    body.inertia = body.static ? Infinity : 0.5 * body.mass * body.r * body.r;
   } else {
-    body.mass = Math.max(0.2, body.w * body.h * 0.004 * mat.density);
-    body.inertia = (body.mass * (body.w * body.w + body.h * body.h)) / 12;
+    body.mass = body.static ? Infinity : body.density * body.w * body.h * 0.001;
+    body.inertia = body.static ? Infinity : (body.mass * (body.w * body.w + body.h * body.h)) / 12;
   }
-  if (body.static) { body.invMass = 0; body.invInertia = 0; }
-  else { body.invMass = 1 / body.mass; body.invInertia = 1 / body.inertia; }
+  body.invMass = body.static || !isFinite(body.mass) ? 0 : 1 / body.mass;
+  body.invInertia = body.static || !isFinite(body.inertia) ? 0 : 1 / body.inertia;
   return body;
 }
 
-export function bodyCorners(b) {
-  const c = Math.cos(b.angle), s = Math.sin(b.angle);
-  const hw = b.w / 2, hh = b.h / 2;
-  const pts = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
-  return pts.map(([px, py]) => ({ x: b.x + px * c - py * s, y: b.y + px * s + py * c }));
+export function makeCircle(x, y, r, opts = {}) {
+  return finishBody(
+    { shape: 'circle', x, y, vx: 0, vy: 0, angle: 0, av: 0, r, w: r * 2, h: r * 2 },
+    opts,
+  );
 }
 
-function circleCircle(a, b) {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  const dist = Math.hypot(dx, dy);
-  const min = a.r + b.r;
-  if (dist >= min || dist === 0) return null;
-  const nx = dx / dist, ny = dy / dist;
-  return { nx, ny, depth: min - dist, px: a.x + nx * a.r, py: a.y + ny * a.r };
+export function makeBox(x, y, w, h, opts = {}) {
+  return finishBody(
+    { shape: 'box', x, y, vx: 0, vy: 0, angle: opts.angle || 0, av: 0, w, h, r: Math.hypot(w, h) / 2 },
+    opts,
+  );
 }
 
-function circleBox(circle, box) {
-  const c = Math.cos(-box.angle), s = Math.sin(-box.angle);
-  const dx = circle.x - box.x, dy = circle.y - box.y;
-  const lx = dx * c - dy * s, ly = dx * s + dy * c;
-  const qx = Math.max(-box.w / 2, Math.min(box.w / 2, lx));
-  const qy = Math.max(-box.h / 2, Math.min(box.h / 2, ly));
-  let nx, ny, depth, px, py;
-  if (qx === lx && qy === ly) {
-    // Circle centre inside the box: push out along the smallest exit.
-    const ex = box.w / 2 - Math.abs(lx), ey = box.h / 2 - Math.abs(ly);
-    if (ex < ey) { nx = lx > 0 ? 1 : -1; ny = 0; depth = ex + circle.r; }
-    else { nx = 0; ny = ly > 0 ? 1 : -1; depth = ey + circle.r; }
-    const cc = Math.cos(box.angle), ss = Math.sin(box.angle);
-    const wx = nx * cc - ny * ss, wy = nx * ss + ny * cc;
-    return { nx: wx, ny: wy, depth, px: circle.x, py: circle.y };
-  }
-  const ddx = lx - qx, ddy = ly - qy;
-  const dist = Math.hypot(ddx, ddy);
-  if (dist >= circle.r) return null;
-  const cc = Math.cos(box.angle), ss = Math.sin(box.angle);
-  nx = (ddx / dist) * cc - (ddy / dist) * ss;
-  ny = (ddx / dist) * ss + (ddy / dist) * cc;
-  px = box.x + (qx * cc - qy * ss);
-  py = box.y + (qx * ss + qy * cc);
-  return { nx, ny, depth: circle.r - dist, px, py };
+// A distance constraint between two anchor points on two bodies.
+// Solved positionally: it pulls the anchors toward their rest length
+// instead of pushing with forces, which keeps long chains stable.
+export function makeSpring(a, b, ax, ay, bx, by, opts = {}) {
+  const pA = localToWorld(a, ax, ay);
+  const pB = localToWorld(b, bx, by);
+  return {
+    kind: 'spring',
+    a, b, ax, ay, bx, by,
+    rest: opts.rest !== undefined ? opts.rest : Math.hypot(pB.x - pA.x, pB.y - pA.y),
+    stiff: opts.stiff || 800,
+    damp: opts.damp !== undefined ? opts.damp : 0.25,
+    breakForce: opts.breakForce !== undefined ? opts.breakForce : 60000,
+    broken: false,
+    color: opts.color || '#e8e0c8',
+  };
 }
 
-function project(corners, ax, ay) {
-  let min = Infinity, max = -Infinity;
+// A pin holds one anchor point of a body to a fixed point in the world.
+export function makePin(body, lx, ly, x, y, opts = {}) {
+  return {
+    kind: 'pin',
+    body, lx, ly, x, y,
+    stiff: opts.stiff || 2000,
+    breakForce: opts.breakForce !== undefined ? opts.breakForce : 300000,
+    broken: false,
+  };
+}
+
+// ---------------------------------------------------------------- helpers
+
+export function localToWorld(body, lx, ly) {
+  const c = Math.cos(body.angle);
+  const s = Math.sin(body.angle);
+  return { x: body.x + lx * c - ly * s, y: body.y + lx * s + ly * c };
+}
+
+export function worldToLocal(body, wx, wy) {
+  const c = Math.cos(-body.angle);
+  const s = Math.sin(-body.angle);
+  const dx = wx - body.x;
+  const dy = wy - body.y;
+  return { x: dx * c - dy * s, y: dx * s + dy * c };
+}
+
+function boxCorners(b) {
+  const c = Math.cos(b.angle);
+  const s = Math.sin(b.angle);
+  const hw = b.w / 2;
+  const hh = b.h / 2;
+  const pts = [
+    [-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh],
+  ];
+  return pts.map(([lx, ly]) => ({ x: b.x + lx * c - ly * s, y: b.y + lx * s + ly * c }));
+}
+
+function boxAxes(b) {
+  const c = Math.cos(b.angle);
+  const s = Math.sin(b.angle);
+  return [
+    { x: c, y: s },
+    { x: -s, y: c },
+  ];
+}
+
+function projectBox(b, axis) {
+  const corners = boxCorners(b);
+  let min = Infinity;
+  let max = -Infinity;
   for (const p of corners) {
-    const d = p.x * ax + p.y * ay;
+    const d = p.x * axis.x + p.y * axis.y;
     if (d < min) min = d;
     if (d > max) max = d;
   }
-  return [min, max];
+  return { min, max };
+}
+
+function pointInBox(px, py, b) {
+  const local = worldToLocal(b, px, py);
+  return Math.abs(local.x) <= b.w / 2 && Math.abs(local.y) <= b.h / 2;
+}
+
+// Velocity of a point on a body (linear + rotational).
+function pointVelocity(b, px, py) {
+  const rx = px - b.x;
+  const ry = py - b.y;
+  return { x: b.vx - b.av * ry, y: b.vy + b.av * rx };
+}
+
+// ---------------------------------------------------------------- collision
+
+// Each contact: point, normal (from A to B), penetration depth.
+function circleCircle(a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const dist = Math.hypot(dx, dy);
+  const min = a.r + b.r;
+  if (dist >= min) return null;
+  const n = dist > 0.0001 ? { x: dx / dist, y: dy / dist } : { x: 1, y: 0 };
+  return {
+    px: a.x + n.x * a.r,
+    py: a.y + n.y * a.r,
+    nx: n.x, ny: n.y,
+    depth: min - dist,
+  };
+}
+
+function circleBox(circle, box) {
+  const local = worldToLocal(box, circle.x, circle.y);
+  const cx = Math.max(-box.w / 2, Math.min(box.w / 2, local.x));
+  const cy = Math.max(-box.h / 2, Math.min(box.h / 2, local.y));
+  const closest = localToWorld(box, cx, cy);
+  let dx = circle.x - closest.x;
+  let dy = circle.y - closest.y;
+  let dist = Math.hypot(dx, dy);
+  if (dist > circle.r) return null;
+  let nx;
+  let ny;
+  let depth;
+  if (dist > 0.0001) {
+    nx = dx / dist;
+    ny = dy / dist;
+    depth = circle.r - dist;
+  } else {
+    // Centre inside the box: push out along the shallowest axis.
+    const pushX = box.w / 2 - Math.abs(local.x);
+    const pushY = box.h / 2 - Math.abs(local.y);
+    const c = Math.cos(box.angle);
+    const s = Math.sin(box.angle);
+    if (pushX < pushY) {
+      const sign = local.x >= 0 ? 1 : -1;
+      nx = c * sign;
+      ny = s * sign;
+      depth = pushX + circle.r;
+    } else {
+      const sign = local.y >= 0 ? 1 : -1;
+      nx = -s * sign;
+      ny = c * sign;
+      depth = pushY + circle.r;
+    }
+  }
+  return { px: closest.x, py: closest.y, nx, ny, depth };
 }
 
 function boxBox(a, b) {
-  const ca = bodyCorners(a), cb = bodyCorners(b);
-  const axes = [];
-  for (const ang of [a.angle, b.angle]) {
-    axes.push([Math.cos(ang), Math.sin(ang)]);
-    axes.push([-Math.sin(ang), Math.cos(ang)]);
-  }
-  let minOverlap = Infinity, bestAxis = null;
-  for (const [ax, ay] of axes) {
-    const [minA, maxA] = project(ca, ax, ay);
-    const [minB, maxB] = project(cb, ax, ay);
-    const overlap = Math.min(maxA, maxB) - Math.max(minA, minB);
+  const axes = [...boxAxes(a), ...boxAxes(b)];
+  let bestDepth = Infinity;
+  let bestAxis = null;
+  for (const axis of axes) {
+    const pa = projectBox(a, axis);
+    const pb = projectBox(b, axis);
+    const overlap = Math.min(pa.max, pb.max) - Math.max(pa.min, pb.min);
     if (overlap <= 0) return null;
-    if (overlap < minOverlap) { minOverlap = overlap; bestAxis = [ax, ay]; }
+    if (overlap < bestDepth) {
+      bestDepth = overlap;
+      bestAxis = axis;
+    }
   }
-  let [nx, ny] = bestAxis;
-  if ((b.x - a.x) * nx + (b.y - a.y) * ny < 0) { nx = -nx; ny = -ny; }
-  // Contact point: average of the deepest vertices of b inside a (fallback: midpoint).
-  let px = 0, py = 0, count = 0;
-  for (const p of cb) {
-    const dx = p.x - a.x, dy = p.y - a.y;
-    const c = Math.cos(-a.angle), s = Math.sin(-a.angle);
-    const lx = dx * c - dy * s, ly = dx * s + dy * c;
-    if (Math.abs(lx) <= a.w / 2 + 1 && Math.abs(ly) <= a.h / 2 + 1) { px += p.x; py += p.y; count++; }
+  // Normal must point from A toward B.
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  if (dx * bestAxis.x + dy * bestAxis.y < 0) {
+    bestAxis = { x: -bestAxis.x, y: -bestAxis.y };
   }
-  if (count > 0) { px /= count; py /= count; }
-  else { px = (a.x + b.x) / 2; py = (a.y + b.y) / 2; }
-  return { nx, ny, depth: minOverlap, px, py };
+  // Contact point: average of the corners of each box that lie inside the
+  // other; fall back to the midpoint between the centres when the overlap
+  // is edge-to-edge and no corner is inside.
+  const points = [];
+  for (const p of boxCorners(a)) if (pointInBox(p.x, p.y, b)) points.push(p);
+  for (const p of boxCorners(b)) if (pointInBox(p.x, p.y, a)) points.push(p);
+  let px;
+  let py;
+  if (points.length > 0) {
+    px = points.reduce((s, p) => s + p.x, 0) / points.length;
+    py = points.reduce((s, p) => s + p.y, 0) / points.length;
+  } else {
+    px = (a.x + b.x) / 2;
+    py = (a.y + b.y) / 2;
+  }
+  return { px, py, nx: bestAxis.x, ny: bestAxis.y, depth: bestDepth };
 }
 
-function collide(a, b) {
+function collidePair(a, b) {
+  if (a.static && b.static) return null;
   if (a.shape === 'circle' && b.shape === 'circle') return circleCircle(a, b);
   if (a.shape === 'circle' && b.shape === 'box') {
     const hit = circleBox(a, b);
-    return hit ? { nx: -hit.nx, ny: -hit.ny, depth: hit.depth, px: hit.px, py: hit.py } : null;
+    if (!hit) return null;
+    return { px: hit.px, py: hit.py, nx: -hit.nx, ny: -hit.ny, depth: hit.depth };
   }
   if (a.shape === 'box' && b.shape === 'circle') return circleBox(b, a);
   return boxBox(a, b);
 }
 
-function applyImpulse(a, b, c) {
-  const rax = c.px - a.x, ray = c.py - a.y;
-  const rbx = c.px - b.x, rby = c.py - b.y;
-  const vaX = a.vx - a.angVel * ray, vaY = a.vy + a.angVel * rax;
-  const vbX = b.vx - b.angVel * rby, vbY = b.vy + b.angVel * rbx;
-  let rvx = vbX - vaX, rvy = vbY - vaY;
-  const vn = rvx * c.nx + rvy * c.ny;
-  if (vn > 0) return;
-  const e = Math.min(a.restitution, b.restitution);
-  const rnA = rax * c.ny - ray * c.nx, rnB = rbx * c.ny - rby * c.nx;
-  const massSum = a.invMass + b.invMass + rnA * rnA * a.invInertia + rnB * rnB * b.invInertia;
-  if (massSum === 0) return;
-  let j = (-(1 + e) * vn) / massSum;
-  // Resting contacts get no bounce.
-  if (vn > -60) j = -vn / massSum;
-  const ix = j * c.nx, iy = j * c.ny;
-  a.vx -= ix * a.invMass; a.vy -= iy * a.invMass;
-  a.angVel -= (rax * iy - ray * ix) * a.invInertia;
-  b.vx += ix * b.invMass; b.vy += iy * b.invMass;
-  b.angVel += (rbx * iy - rby * ix) * b.invInertia;
-  // Friction.
-  rvx = (b.vx - b.angVel * rby) - (a.vx - a.angVel * ray);
-  rvy = (b.vy + b.angVel * rbx) - (a.vy + a.angVel * rax);
-  const tx = -c.ny, ty = c.nx;
+// ---------------------------------------------------------------- impulse
+
+function applyImpulse(a, b, contact) {
+  const { px, py, nx, ny } = contact;
+  const raX = px - a.x;
+  const raY = py - a.y;
+  const rbX = px - b.x;
+  const rbY = py - b.y;
+  const va = pointVelocity(a, px, py);
+  const vb = pointVelocity(b, px, py);
+  const rvx = vb.x - va.x;
+  const rvy = vb.y - va.y;
+  const vn = rvx * nx + rvy * ny;
+  if (vn > 0) return; // separating already
+  // Restitution only counts for a real impact: a resting contact that
+  // keeps its bounce would jitter forever, micro-bouncing every step.
+  const rest = vn < -30 ? Math.max(a.rest, b.rest) : 0;
+  const raCross = raX * ny - raY * nx;
+  const rbCross = rbX * ny - rbY * nx;
+  const invMassSum =
+    a.invMass + b.invMass +
+    raCross * raCross * a.invInertia +
+    rbCross * rbCross * b.invInertia;
+  if (invMassSum <= 0) return;
+  const jn = (-(1 + rest) * vn) / invMassSum;
+  const ix = jn * nx;
+  const iy = jn * ny;
+  a.vx -= ix * a.invMass;
+  a.vy -= iy * a.invMass;
+  a.av -= a.invInertia * (raX * iy - raY * ix);
+  b.vx += ix * b.invMass;
+  b.vy += iy * b.invMass;
+  b.av += b.invInertia * (rbX * iy - rbY * ix);
+
+  // Friction: a tangent impulse, capped by the pair's grip.
+  const tx = -ny;
+  const ty = nx;
   const vt = rvx * tx + rvy * ty;
-  const mu = Math.sqrt(a.friction * b.friction);
-  let jt = (-vt / massSum) * 0.8;
-  const maxFriction = j * mu;
-  jt = Math.max(-maxFriction, Math.min(maxFriction, jt));
-  const fx = jt * tx, fy = jt * ty;
-  a.vx -= fx * a.invMass; a.vy -= fy * a.invMass;
-  a.angVel -= (rax * fy - ray * fx) * a.invInertia;
-  b.vx += fx * b.invMass; b.vy += fy * b.invMass;
-  b.angVel += (rbx * fy - rby * fx) * b.invInertia;
-  return Math.abs(j);
+  const mu = (a.friction + b.friction) / 2;
+  let jt = -vt / invMassSum;
+  const maxFriction = jn * mu;
+  if (jt > maxFriction) jt = maxFriction;
+  if (jt < -maxFriction) jt = -maxFriction;
+  const fx = jt * tx;
+  const fy = jt * ty;
+  a.vx -= fx * a.invMass;
+  a.vy -= fy * a.invMass;
+  a.av -= a.invInertia * (raX * fy - raY * fx);
+  b.vx += fx * b.invMass;
+  b.vy += fy * b.invMass;
+  b.av += b.invInertia * (rbX * fy - rbY * fx);
 }
 
-function positionalCorrection(a, b, c) {
-  const percent = 0.6, slop = 0.5;
-  const totalInv = a.invMass + b.invMass;
-  if (totalInv === 0) return;
-  const mag = Math.max(c.depth - slop, 0) / totalInv * percent;
-  a.x -= c.nx * mag * a.invMass; a.y -= c.ny * mag * a.invMass;
-  b.x += c.nx * mag * b.invMass; b.y += c.ny * mag * b.invMass;
+function positionalCorrection(a, b, contact) {
+  const slop = 0.5;
+  const percent = 0.8;
+  const depth = Math.max(contact.depth - slop, 0);
+  if (depth <= 0) return;
+  const total = a.invMass + b.invMass;
+  if (total <= 0) return;
+  const push = (depth * percent) / total;
+  a.x -= contact.nx * push * a.invMass;
+  a.y -= contact.ny * push * a.invMass;
+  b.x += contact.nx * push * b.invMass;
+  b.y += contact.ny * push * b.invMass;
 }
 
-// A spring is solved as a positional distance constraint (a few passes a step):
-// the attach points are pulled toward their rest distance, which stays stable
-// at any stiffness, and the relative velocity along the axis is damped so the
-// joint does not oscillate. `stiff` only sets how hard a stretch pulls for the
-// snap check: a spring whose stretch exceeds breakForce / stiff snaps.
-function solveSpring(s, dt, events) {
-  const { ax, ay, bx, by } = springEndpoints(s);
-  let dx = bx - ax, dy = by - ay;
-  const dist = Math.hypot(dx, dy) || 0.001;
-  dx /= dist; dy /= dist;
+// ---------------------------------------------------------------- springs & pins
+
+function solveSpring(s) {
+  if (s.broken) return;
+  const pA = localToWorld(s.a, s.ax, s.ay);
+  const pB = localToWorld(s.b, s.bx, s.by);
+  let dx = pB.x - pA.x;
+  let dy = pB.y - pA.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.0001) return;
   const err = dist - s.rest;
-  if (Math.abs(err) * s.stiff > s.breakForce && !s.pin && !events.brokenSprings.includes(s)) {
-    events.brokenSprings.push(s);
+  // A stretched link snaps when the pull on it passes its breaking load.
+  if (Math.abs(err) * s.stiff > s.breakForce) {
+    s.broken = true;
     return;
   }
-  const invA = s.a && !s.a.static ? s.a.invMass : 0;
-  const invB = !s.pin && s.b && !s.b.static ? s.b.invMass : 0;
-  const total = invA + invB;
-  if (total === 0) return;
-  // Pull the attach points toward the rest distance (50% of the error a pass).
-  const corr = err * 0.5;
-  if (s.a && invA) { s.a.x += dx * corr * (invA / total); s.a.y += dy * corr * (invA / total); }
-  if (!s.pin && s.b && invB) { s.b.x -= dx * corr * (invB / total); s.b.y -= dy * corr * (invB / total); }
-  // Damp the relative velocity along the spring's axis.
-  const va = s.a ? { x: s.a.vx, y: s.a.vy } : { x: 0, y: 0 };
-  const vb = s.pin ? { x: 0, y: 0 } : s.b ? { x: s.b.vx, y: s.b.vy } : { x: 0, y: 0 };
-  const relV = (vb.x - va.x) * dx + (vb.y - va.y) * dy;
-  const lambda = (relV * Math.min(0.5, (s.damp ?? 9) / 45)) / total;
-  if (s.a && invA) { s.a.vx += dx * lambda * invA; s.a.vy += dy * lambda * invA; }
-  if (!s.pin && s.b && invB) { s.b.vx -= dx * lambda * invB; s.b.vy -= dy * lambda * invB; }
+  const nx = dx / dist;
+  const ny = dy / dist;
+  // Positional distance constraint, solved the XPBD way: the correction
+  // is split between the two bodies by an effective mass that counts both
+  // the linear mass and the lever arm at each anchor, so a link also
+  // rotates a body back into place instead of only shoving its centre.
+  // (A centre-only correction lets a body spin freely around its anchor
+  // while the link yanks its centre — that feedback blows a bridge apart
+  // the moment a ball hits a plank's corner.)
+  const rAx = pA.x - s.a.x;
+  const rAy = pA.y - s.a.y;
+  const rBx = pB.x - s.b.x;
+  const rBy = pB.y - s.b.y;
+  const crossA = rAx * ny - rAy * nx;
+  const crossB = rBx * ny - rBy * nx;
+  const eff =
+    s.a.invMass + s.b.invMass +
+    crossA * crossA * s.a.invInertia +
+    crossB * crossB * s.b.invInertia;
+  if (eff <= 0) return;
+  const lambda = (err * 0.5) / eff;
+  s.a.x += nx * lambda * s.a.invMass;
+  s.a.y += ny * lambda * s.a.invMass;
+  s.a.angle += s.a.invInertia * (rAx * (ny * lambda) - rAy * (nx * lambda));
+  s.b.x -= nx * lambda * s.b.invMass;
+  s.b.y -= ny * lambda * s.b.invMass;
+  s.b.angle -= s.b.invInertia * (rBx * (ny * lambda) - rBy * (nx * lambda));
+  // Damp the relative velocity along the link so it settles instead of
+  // ringing: remove a fraction of the approach speed as an impulse split
+  // by inverse mass. (A plain velocity kick scaled by an arbitrary
+  // constant overshoots and pumps energy into the link — it must stay a
+  // fraction of the relative speed.)
+  const va = pointVelocity(s.a, pA.x, pA.y);
+  const vb = pointVelocity(s.b, pB.x, pB.y);
+  const rel = (vb.x - va.x) * nx + (vb.y - va.y) * ny;
+  const total = s.a.invMass + s.b.invMass;
+  if (total <= 0) return;
+  const j = (-rel * s.damp) / total;
+  s.a.vx -= nx * j * s.a.invMass;
+  s.a.vy -= ny * j * s.a.invMass;
+  s.b.vx += nx * j * s.b.invMass;
+  s.b.vy += ny * j * s.b.invMass;
 }
 
-// A spring between two bodies (or a body and a world anchor). `pin` holds a
-// body point to a fixed world anchor instead of to a second body.
-export function makeSpring(a, b, ax, ay, bx, by, opts = {}) {
-  const worldA = a ? { x: a.x + ax, y: a.y + ay } : { x: ax, y: ay };
-  const worldB = b ? { x: b.x + bx, y: b.y + by } : { x: bx, y: by };
-  return {
-    id: nextId++,
-    a, b, ax, ay, bx, by,
-    rest: opts.rest ?? Math.hypot(worldB.x - worldA.x, worldB.y - worldA.y),
-    stiff: opts.stiff ?? 420,
-    damp: opts.damp ?? 9,
-    breakForce: opts.breakForce ?? 42000,
-    pin: !!opts.pin, // a pin: body point held to a world anchor (b is null)
-    anchorX: opts.anchorX ?? worldB.x,
-    anchorY: opts.anchorY ?? worldB.y,
-  };
+function solvePin(p) {
+  if (p.broken) return;
+  const anchor = localToWorld(p.body, p.lx, p.ly);
+  const dx = p.x - anchor.x;
+  const dy = p.y - anchor.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.0001) return;
+  if (dist * p.stiff > p.breakForce) {
+    p.broken = true;
+    return;
+  }
+  const nx = dx / dist;
+  const ny = dy / dist;
+  // A pin is a point constraint, solved the same XPBD way as a spring:
+  // the correction is split between shifting the body and rotating it,
+  // by the effective mass at the anchor's lever arm. Shoving the centre
+  // alone lets the body spin around its anchor while the pin yanks the
+  // centre — the spin feeds the yank and the whole thing explodes.
+  const rx = anchor.x - p.body.x;
+  const ry = anchor.y - p.body.y;
+  const cross = rx * ny - ry * nx;
+  const eff = p.body.invMass + cross * cross * p.body.invInertia;
+  if (eff <= 0) return;
+  // Pins are stiff: correct half the gap per pass, three passes a step.
+  const lambda = (dist * 0.5) / eff;
+  p.body.x += nx * lambda * p.body.invMass;
+  p.body.y += ny * lambda * p.body.invMass;
+  p.body.angle += p.body.invInertia * (rx * (ny * lambda) - ry * (nx * lambda));
+  // Kill the anchor's velocity toward or away from the pin with a proper
+  // point impulse, so spin is corrected as spin instead of being turned
+  // into runaway linear speed.
+  const v = pointVelocity(p.body, anchor.x, anchor.y);
+  const along = v.x * nx + v.y * ny;
+  const j = (-along * 0.5) / eff;
+  p.body.vx += nx * j * p.body.invMass;
+  p.body.vy += ny * j * p.body.invMass;
+  p.body.av += p.body.invInertia * (rx * (ny * j) - ry * (nx * j));
 }
 
-export function springEndpoints(s) {
-  const ax = s.a ? s.a.x + s.ax * Math.cos(s.a.angle) - s.ay * Math.sin(s.a.angle) : s.ax;
-  const ay = s.a ? s.a.y + s.ax * Math.sin(s.a.angle) + s.ay * Math.cos(s.a.angle) : s.ay;
-  let bx, by;
-  if (s.pin) { bx = s.anchorX; by = s.anchorY; }
-  else if (s.b) {
-    bx = s.b.x + s.bx * Math.cos(s.b.angle) - s.by * Math.sin(s.b.angle);
-    by = s.b.y + s.bx * Math.sin(s.b.angle) + s.by * Math.cos(s.b.angle);
-  } else { bx = s.bx; by = s.by; }
-  return { ax, ay, bx, by };
+// ---------------------------------------------------------------- motors
+
+function updateMotor(body, dt, ramp, gain) {
+  if (body.motor === null || body.motor === undefined) return;
+  const target = body.motor;
+  const change = Math.max(-ramp * dt, Math.min(ramp * dt, gain * (target - body.av)));
+  body.av += change;
 }
 
-export function stepWorld(world, dt, events) {
-  const bodies = world.bodies;
-  const g = world.gravity * world.gravityScale;
-  const wind = world.wind;
+// ---------------------------------------------------------------- stepping
+
+export function stepWorld(world, dt) {
+  const bodies = world.bodies.filter((b) => !b.dead);
+  const g = GRAVITY * world.gravityScale;
   for (const b of bodies) {
     if (b.static) continue;
     b.vy += g * dt;
-    b.vx += wind * dt;
-    if (b.motor) {
-      // Drive the wheel toward its target spin, hard enough to beat contact
-      // friction: a motor wheel that cannot hold its spin cannot drive a car.
-      const diff = b.motor - b.angVel;
-      b.angVel += Math.max(-140 * dt, Math.min(140 * dt, diff * 0.6));
+    b.vx += world.wind * dt;
+    // Gentle air drag keeps fast bodies from running away forever.
+    b.vx *= 1 - 0.02 * dt;
+    b.vy *= 1 - 0.005 * dt;
+    if (b.material === 'sand') {
+      b.vx *= 1 - 1.6 * dt;
+      b.vy *= 1 - 0.4 * dt;
+      b.av *= 1 - 2 * dt;
     }
-    b.vx *= 0.999; b.vy *= 0.999; b.angVel *= 0.995;
+    updateMotor(b, dt, world.motorRamp, world.motorGain);
   }
-  // Springs (three passes: stiff joints settle better).
-  for (let pass = 0; pass < 3; pass++) {
-    for (const s of world.springs) solveSpring(s, dt, events);
-  }
-  // Mouse grab joint: a stiff spring to the pointer.
-  if (world.grab) {
-    const { body, x, y } = world.grab;
-    if (!body.static) {
-      const k = 0.9;
-      body.vx += (x - body.x) * k * 12 * dt;
-      body.vy += (y - body.y) * k * 12 * dt;
-      body.angVel *= 0.9;
-    }
-  }
-  // Integrate.
   for (const b of bodies) {
     if (b.static) continue;
-    b.x += b.vx * dt; b.y += b.vy * dt;
-    b.angle += b.angVel * dt;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.angle += b.av * dt;
   }
-  // Collisions, a few solver passes.
+  // Collisions: two impulse passes, then push overlapping bodies apart.
   const contacts = [];
   for (let i = 0; i < bodies.length; i++) {
     for (let j = i + 1; j < bodies.length; j++) {
-      const a = bodies[i], b = bodies[j];
-      if (a.static && b.static) continue;
-      // Cheap broadphase: bounding circles.
-      const ra = a.shape === 'circle' ? a.r : Math.hypot(a.w, a.h) / 2;
-      const rb = b.shape === 'circle' ? b.r : Math.hypot(b.w, b.h) / 2;
-      const dx = b.x - a.x, dy = b.y - a.y;
-      if (dx * dx + dy * dy > (ra + rb) * (ra + rb)) continue;
-      const c = collide(a, b);
-      if (c) contacts.push([a, b, c]);
+      const hit = collidePair(bodies[i], bodies[j]);
+      if (hit) contacts.push([bodies[i], bodies[j], hit]);
     }
   }
+  for (let pass = 0; pass < 2; pass++) {
+    for (const [a, b, hit] of contacts) applyImpulse(a, b, hit);
+  }
+  for (const [a, b, hit] of contacts) positionalCorrection(a, b, hit);
+  // Constraints: three positional passes, springs then pins.
+  // Positions before the passes, so the passes can hand their effect back
+  // to the velocities afterwards: a positional correction that moves a
+  // body must also cancel the velocity that put it there, or gravity's
+  // pull accumulates step after step and a bridge slowly sinks through
+  // its own constraints. (This is the standard PBD velocity update,
+  // scoped to the constraint phase so the collision impulses keep their
+  // own velocity changes.)
+  const before = bodies.map((b) => ({ x: b.x, y: b.y, angle: b.angle }));
   for (let pass = 0; pass < 3; pass++) {
-    for (const [a, b, c] of contacts) {
-      const impact = applyImpulse(a, b, c);
-      if (pass === 0 && impact && impact > 260) {
-        events.impacts.push({ x: c.px, y: c.py, strength: Math.min(impact, 1200) });
-      }
-    }
+    for (const s of world.springs) solveSpring(s);
+    for (const p of world.pins) solvePin(p);
   }
-  for (const [a, b, c] of contacts) positionalCorrection(a, b, c);
-  // World bounds: floor, walls, ceiling. Bodies that fall out the bottom are removed.
-  for (const b of bodies) {
+  for (let i = 0; i < bodies.length; i++) {
+    const b = bodies[i];
     if (b.static) continue;
-    const r = b.shape === 'circle' ? b.r : Math.max(b.w, b.h) / 2;
-    if (b.x < r) { b.x = r; if (b.vx < 0) b.vx = -b.vx * b.restitution; }
-    if (b.x > WORLD.width - r) { b.x = WORLD.width - r; if (b.vx > 0) b.vx = -b.vx * b.restitution; }
-    if (b.y < r) { b.y = r; if (b.vy < 0) b.vy = -b.vy * b.restitution; }
-    if (b.y > WORLD.height + 220) events.fellOut.push(b);
+    const s = before[i];
+    b.vx += (b.x - s.x) / dt;
+    b.vy += (b.y - s.y) / dt;
+    b.av += (b.angle - s.angle) / dt;
   }
-  // Cap speeds so nothing tunnels or explodes numerically.
-  for (const b of bodies) {
-    if (b.static) continue;
-    const sp = Math.hypot(b.vx, b.vy);
-    if (sp > 2400) { b.vx *= 2400 / sp; b.vy *= 2400 / sp; }
-    if (Math.abs(b.angVel) > 30) b.angVel = Math.sign(b.angVel) * 30;
+  // Prune broken links and dead bodies.
+  world.springs = world.springs.filter((s) => !s.broken);
+  world.pins = world.pins.filter((p) => !p.broken);
+  world.bodies = world.bodies.filter((b) => !b.dead);
+  // Particles age out on their own.
+  for (const pt of world.particles) {
+    pt.life -= dt;
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.vy += 300 * dt;
   }
+  world.particles = world.particles.filter((pt) => pt.life > 0);
+  world.time += dt;
 }

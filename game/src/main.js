@@ -1,259 +1,269 @@
-// Tumbleworks boot and loop: builds the DOM toolbar and panels, runs the fixed
-// 1/60 s simulation, paints every frame, and stages ?shot= scenes for screenshots.
-//
-// ?seed=N fixes the scene randomness. ?shot=tower|bridge|car|domino|challenge
-// (with &seed=N) stages that scene instead of running the loop, paints it twice
-// and sets window.__shotReady for a screenshot.
-import { STEP, TOOLS, CHALLENGES, SCENES } from './config.js';
-import { createWorld, clearDynamic, step, showMessage, dynamicCount, snapshot, undo as undoWorld } from './world.js';
-import { buildScene } from './scenes.js';
-import { startChallenge, stopChallenge, checkChallenge, challengeBombsLeft } from './challenges.js';
-import { createRenderer } from './render.js';
+// Tumbleworks — boot and main loop.
+// Builds the toolbar, wires the tools, scenes and challenges, runs the
+// fixed-step simulation and renders every frame. Also exposes the debug
+// handle window.__tumbleworks and the shot flag window.__shotReady.
+
+import { SPEEDS, STEP, TOOLS } from './config.js';
+import { createWorld, clearDynamic, pushUndo, step, undo } from './world.js';
+import { SCENES, loadScene } from './scenes.js';
+import { CHALLENGES, loadChallenge } from './challenges.js';
 import { createInput } from './input.js';
-import { setSoundEnabled, playClick, playSnap, playThud, playWin } from './audio.js';
-import { stageShot } from './shots.js';
+import { render } from './render.js';
+import { SoundBank } from './audio.js';
+import { runShot } from './shots.js';
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const world = createWorld();
+const sounds = new SoundBank();
 
-const canvas = document.getElementById('game');
-const renderer = createRenderer(canvas);
-
-// Shared UI state: the input module and the renderer both read it.
-const ui = {
-  tool: 'grab',
-  ghost: null,
-  springFrom: null,
-  pointer: null,
-  setTool(id) {
-    ui.tool = id;
-    ui.springFrom = null;
-    ui.ghost = null;
-    document.querySelectorAll('.tool-btn').forEach((b) => b.classList.toggle('active', b.dataset.tool === id));
-    const def = TOOLS.find((t) => t.id === id);
-    document.getElementById('tool-hint').textContent = def ? `${def.name} — ${def.hint}` : '';
-  },
-  togglePause() {
-    world.paused = !world.paused;
-    document.getElementById('pause-btn').textContent = world.paused ? '▶ Play' : '⏸ Pause';
-    playClick();
-  },
-  resetScene() {
-    snapshot(world);
-    stopChallenge(world);
-    clearDynamic(world);
-    buildScene(world, ui.scene);
-    showMessage(world, `${SCENES.find((s) => s.id === ui.scene)?.name ?? 'Scene'} loaded — build, break, bounce!`, 4);
-    updateChallengeCard();
-  },
-  flipGravity() {
-    world.gravityScale = world.gravityScale > 0 ? -1 : 1;
-    document.getElementById('gravity').value = String(world.gravityScale);
-    document.getElementById('gravity-label').textContent = `Gravity ${world.gravityScale.toFixed(2)}×`;
-    showMessage(world, world.gravityScale > 0 ? 'Gravity: down' : 'Gravity: UP — everything floats!', 2);
-  },
-  onClear() { updateChallengeCard(); },
-  scene: 'tower',
+const view = {
+  scene: SCENES[0],
+  challenge: null,
+  challengeStatus: null,
+  springArmed: false,
+  paused: false,
+  speed: 1,
+  soundOn: true,
 };
 
-let world = createWorld(seed);
+let currentSceneId = 'tower';
+let challengeWon = false;
 
-// ---- DOM: toolbar, top bar, side panel ------------------------------------
-function buildToolbar() {
-  const bar = document.getElementById('toolbar');
-  for (const t of TOOLS) {
-    const btn = document.createElement('button');
-    btn.className = 'tool-btn';
-    btn.dataset.tool = t.id;
-    btn.innerHTML = `<span class="tool-icon">${toolIcon(t.id)}</span><span class="tool-name">${t.name}</span><span class="tool-key">${t.key}</span>`;
-    btn.title = `${t.name} (${t.key}) — ${t.hint}`;
-    btn.addEventListener('click', () => { ui.setTool(t.id); playClick(); });
-    bar.appendChild(btn);
+// ---------------------------------------------------------------- toolbar
+
+const toolsBar = document.getElementById('tools');
+const scenesBar = document.getElementById('scenes');
+const challengesBar = document.getElementById('challenges');
+
+function makeButton(label, title, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = label;
+  if (title) btn.title = title;
+  btn.addEventListener('click', () => {
+    sounds.ensure();
+    sounds.click();
+    onClick(btn);
+  });
+  return btn;
+}
+
+let toolButtons = {};
+for (const tool of TOOLS) {
+  const btn = makeButton(tool.label, tool.hint, () => selectTool(tool.id));
+  btn.dataset.tool = tool.id;
+  toolButtons[tool.id] = btn;
+  toolsBar.appendChild(btn);
+}
+
+function selectTool(id) {
+  input.setTool(id);
+  for (const [tid, btn] of Object.entries(toolButtons)) {
+    btn.classList.toggle('active', tid === id);
+  }
+  document.getElementById('tool-hint').textContent =
+    TOOLS.find((t) => t.id === id).hint;
+}
+
+for (const scene of SCENES) {
+  const btn = makeButton(scene.name, `Load the ${scene.name} scene`, () => {
+    view.challenge = null;
+    challengeWon = false;
+    currentSceneId = scene.id;
+    view.scene = loadScene(world, scene.id);
+    refreshChallengeButtons();
+  });
+  btn.dataset.scene = scene.id;
+  scenesBar.appendChild(btn);
+}
+
+function refreshChallengeButtons() {
+  for (const btn of challengesBar.querySelectorAll('button')) {
+    btn.classList.toggle('active', !!view.challenge && btn.dataset.challenge === view.challenge.id);
+  }
+  for (const btn of scenesBar.querySelectorAll('button')) {
+    btn.classList.toggle('active', !view.challenge && btn.dataset.scene === currentSceneId);
   }
 }
 
-function toolIcon(id) {
-  return { grab: '✋', ball: '●', box: '▣', plank: '▬', wheel: '◎', spring: '∿', pin: '📌', bomb: '💣', sand: '∷', erase: '⌫' }[id] ?? '•';
+for (const challenge of CHALLENGES) {
+  const btn = makeButton(challenge.name, challenge.blurb, () => {
+    view.challenge = loadChallenge(world, challenge.id);
+    challengeWon = false;
+    view.challengeStatus = view.challenge.check(world);
+    refreshChallengeButtons();
+  });
+  btn.dataset.challenge = challenge.id;
+  challengesBar.appendChild(btn);
 }
 
-function buildPanels() {
-  const sceneSel = document.getElementById('scene-select');
-  for (const s of SCENES) {
-    const opt = document.createElement('option');
-    opt.value = s.id; opt.textContent = s.name;
-    sceneSel.appendChild(opt);
-  }
-  sceneSel.value = ui.scene;
-  sceneSel.addEventListener('change', () => { ui.scene = sceneSel.value; ui.resetScene(); playClick(); });
+// Transport controls: pause, single step, speed, gravity, wind, sound.
+const pauseBtn = document.getElementById('pause-btn');
+pauseBtn.addEventListener('click', () => {
+  view.paused = !view.paused;
+  pauseBtn.textContent = view.paused ? '▶ Play' : '⏸ Pause';
+  pauseBtn.classList.toggle('active', view.paused);
+});
+document.getElementById('step-btn').addEventListener('click', () => {
+  view.paused = true;
+  pauseBtn.textContent = '▶ Play';
+  stepOnce();
+});
+const speedBtn = document.getElementById('speed-btn');
+speedBtn.addEventListener('click', () => {
+  const idx = SPEEDS.indexOf(view.speed);
+  view.speed = SPEEDS[(idx + 1) % SPEEDS.length];
+  speedBtn.textContent = `${view.speed}×`;
+});
+const gravitySlider = document.getElementById('gravity');
+const windSlider = document.getElementById('wind');
+gravitySlider.addEventListener('input', () => {
+  world.gravityScale = parseFloat(gravitySlider.value);
+  document.getElementById('gravity-val').textContent = `${world.gravityScale.toFixed(1)}×`;
+});
+windSlider.addEventListener('input', () => {
+  world.wind = parseFloat(windSlider.value);
+  document.getElementById('wind-val').textContent = `${world.wind > 0 ? '+' : ''}${world.wind}`;
+});
+document.getElementById('sound-btn').addEventListener('click', (e) => {
+  view.soundOn = !view.soundOn;
+  sounds.setEnabled(view.soundOn);
+  e.currentTarget.textContent = view.soundOn ? '🔊 Sound' : '🔇 Muted';
+});
+document.getElementById('undo-btn').addEventListener('click', () => undo(world));
+document.getElementById('clear-btn').addEventListener('click', () => {
+  pushUndo(world);
+  clearDynamic(world);
+});
 
-  const chalSel = document.getElementById('challenge-select');
-  const free = document.createElement('option');
-  free.value = ''; free.textContent = 'Free Play';
-  chalSel.appendChild(free);
-  for (const c of CHALLENGES) {
-    const opt = document.createElement('option');
-    opt.value = c.id; opt.textContent = c.name;
-    chalSel.appendChild(opt);
+// ---------------------------------------------------------------- input
+
+const input = createInput(canvas, world, {
+  onPlace: () => sounds.pop(false),
+  onBomb: () => sounds.pop(true),
+  onErase: () => sounds.click(),
+  onGrab: () => sounds.ensure(),
+  onSpringArm: () => {
+    view.springArmed = true;
+  },
+});
+
+window.addEventListener('keydown', (event) => {
+  if (event.key === ' ' && event.target === document.body) {
+    event.preventDefault();
+    pauseBtn.click();
   }
-  chalSel.addEventListener('change', () => {
-    if (chalSel.value) {
-      startChallenge(world, chalSel.value);
-      playClick();
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+    event.preventDefault();
+    undo(world);
+  }
+  if (event.key.toLowerCase() === 'c' && !event.ctrlKey && !event.metaKey) {
+    pushUndo(world);
+    clearDynamic(world);
+  }
+  if (event.key.toLowerCase() === 'r' && !event.ctrlKey && !event.metaKey) {
+    if (view.challenge) {
+      view.challenge = loadChallenge(world, view.challenge.id);
+      challengeWon = false;
     } else {
-      stopChallenge(world);
-      ui.resetScene();
+      view.scene = loadScene(world, currentSceneId);
     }
-    updateChallengeCard();
-  });
-
-  document.getElementById('pause-btn').addEventListener('click', ui.togglePause);
-  document.getElementById('step-btn').addEventListener('click', () => {
-    if (!world.paused) ui.togglePause();
-    step(world, STEP);
-    playClick();
-  });
-  document.getElementById('speed').addEventListener('change', (e) => { world.speed = Number(e.target.value); });
-  document.getElementById('gravity').addEventListener('input', (e) => {
-    world.gravityScale = Number(e.target.value);
-    document.getElementById('gravity-label').textContent = `Gravity ${world.gravityScale.toFixed(2)}×`;
-  });
-  document.getElementById('wind').addEventListener('input', (e) => {
-    world.wind = Number(e.target.value);
-    document.getElementById('wind-label').textContent = `Wind ${world.wind > 0 ? '+' : ''}${world.wind}`;
-  });
-  document.getElementById('sound-btn').addEventListener('click', (e) => {
-    const on = e.target.textContent.includes('🔊');
-    setSoundEnabled(!on);
-    e.target.textContent = on ? '🔇 Muted' : '🔊 Sound';
-  });
-  document.getElementById('undo-btn').addEventListener('click', () => { if (undoWorld(world)) playSnap(); });
-  document.getElementById('clear-btn').addEventListener('click', () => { snapshot(world); clearDynamic(world); showMessage(world, 'Lot cleared — fresh canvas!', 2); updateChallengeCard(); });
-  document.getElementById('reset-btn').addEventListener('click', ui.resetScene);
-}
-
-function updateChallengeCard() {
-  const card = document.getElementById('challenge-card');
-  const c = world.challenge;
-  if (!c) {
-    card.innerHTML = '<h2>Free Play</h2><p>Pick a tool on the left and build whatever you like. Try a challenge for a goal — or just blow things up.</p>';
-    return;
   }
-  const bombs = challengeBombsLeft(world);
-  card.innerHTML = `<h2>${c.def.name} ${c.won ? '★'.repeat(c.stars) + '☆'.repeat(3 - c.stars) : ''}</h2>
-    <p>${c.def.blurb}</p>
-    <p class="challenge-stats">Parts used: <b>${c.partsUsed}</b> (par ${c.def.par}) · Time: <b>${Math.round(world.time - c.startedAt)}s</b>${c.id === 'tower' ? ` · Bombs left: <b>${bombs}</b>` : ''}</p>
-    ${c.won ? '<p class="challenge-won">Challenge complete! Pick another, or keep playing.</p>' : ''}`;
-}
-
-// ---- Stats line ------------------------------------------------------------
-let frames = 0, lastFpsAt = performance.now(), fps = 60;
-function updateStats(force = false) {
-  const now = performance.now();
-  frames++;
-  if (force || now - lastFpsAt >= 500) {
-    if (!force) fps = Math.round((frames * 1000) / (now - lastFpsAt));
-    frames = 0; lastFpsAt = now;
-    document.getElementById('stats').textContent =
-      `Objects ${dynamicCount(world)} · Springs ${world.springs.length} · ${fps} fps · Broken ${world.stats.broken} · Booms ${world.stats.explosions}`;
+  if (event.key.toLowerCase() === 'g' && !event.ctrlKey && !event.metaKey) {
+    world.gravityScale = -world.gravityScale;
+    gravitySlider.value = String(world.gravityScale);
+    document.getElementById('gravity-val').textContent = `${world.gravityScale.toFixed(1)}×`;
   }
-  if (world.challenge) updateChallengeCardThrottled();
+});
+
+// ---------------------------------------------------------------- loop
+
+let accumulator = 0;
+let lastTime = performance.now();
+let lastImpact = 0;
+
+function stepOnce() {
+  input.applyGrab(STEP);
+  step(world, STEP);
+  afterStep();
 }
 
-let lastCardAt = 0;
-function updateChallengeCardThrottled() {
-  const now = performance.now();
-  if (now - lastCardAt < 500) return;
-  lastCardAt = now;
-  updateChallengeCard();
-}
-
-// ---- Sizing ----------------------------------------------------------------
-function viewport() {
-  const rect = canvas.parentElement.getBoundingClientRect();
-  return { w: Math.max(320, rect.width), h: Math.max(240, rect.height) };
-}
-
-// ---- Shot mode: stage, paint, signal ready --------------------------------
-function runShot(name) {
-  const staged = stageShot(name);
-  world = staged;
-  const toolForShot = { tower: 'bomb', bridge: 'grab', car: 'wheel', domino: 'ball', challenge: 'plank' }[name] ?? 'grab';
-  const sceneForShot = { tower: 'tower', bridge: 'bridge', car: 'car', domino: 'domino', challenge: 'tower' }[name] ?? 'tower';
-  ui.scene = sceneForShot;
-  const sceneSel = document.getElementById('scene-select');
-  if (sceneSel) sceneSel.value = sceneForShot;
-  if (name === 'challenge') {
-    const chalSel = document.getElementById('challenge-select');
-    if (chalSel) chalSel.value = 'bridge';
+function afterStep() {
+  // Collision thuds: listen to the fastest body for impacts.
+  let fastest = 0;
+  for (const b of world.bodies) {
+    if (b.static) continue;
+    const speed = Math.hypot(b.vx, b.vy);
+    if (speed > fastest) fastest = speed;
   }
-  ui.setTool(toolForShot);
-  updateChallengeCard();
-  updateStats(true);
-  let painted = 0;
-  function paint() {
-    const { w, h } = viewport();
-    renderer.draw(ui, world, w, h);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+  if (fastest > 500 && performance.now() - lastImpact > 240) {
+    lastImpact = performance.now();
+    sounds.thud(fastest);
   }
-  requestAnimationFrame(paint);
-}
-
-// ---- Live game --------------------------------------------------------------
-function runGame() {
-  buildScene(world, ui.scene);
-  showMessage(world, 'Welcome to Tumbleworks — pick a tool and build something!', 6);
-  createInput(canvas, renderer, world, ui);
-  let accumulator = 0;
-  let last = performance.now();
-  let wonAnnounced = false;
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    const elapsed = Math.min((now - last) / 1000, 0.25);
-    last = now;
-    if (!world.paused) {
-      accumulator += elapsed * world.speed;
-      let guard = 0;
-      while (accumulator >= STEP && guard < 8) {
-        const events = step(world, STEP);
-        for (const hit of events.impacts) {
-          if (hit.strength > 320) playThud(hit.strength);
-        }
-        if (events.brokenSprings.length > 0) playSnap();
-        accumulator -= STEP;
-        guard++;
-      }
-      if (guard >= 8) accumulator = 0;
-      checkChallenge(world);
-      if (world.challenge?.won && !wonAnnounced) {
-        wonAnnounced = true;
-        playWin();
-      }
-      if (!world.challenge?.won) wonAnnounced = false;
+  if (view.challenge) {
+    const status = view.challenge.check(world);
+    view.challengeStatus = status;
+    if (status.done && !challengeWon) {
+      challengeWon = true;
+      sounds.fanfare();
     }
-    const { w, h } = viewport();
-    renderer.draw(ui, world, w, h);
-    updateStats();
   }
+}
+
+function frame(now) {
+  const elapsed = Math.min(0.1, (now - lastTime) / 1000);
+  lastTime = now;
+  if (!view.paused) {
+    accumulator += elapsed * view.speed;
+    let guard = 0;
+    while (accumulator >= STEP && guard < 8) {
+      stepOnce();
+      accumulator -= STEP;
+      guard++;
+    }
+    if (guard >= 8) accumulator = 0;
+  }
+  view.springArmed = !!input.state.springFirst;
+  render(ctx, world, view);
   requestAnimationFrame(frame);
 }
 
-buildToolbar();
-buildPanels();
-ui.setTool('grab');
-updateChallengeCard();
+function renderOnce() {
+  if (view.challenge) view.challengeStatus = view.challenge.check(world);
+  render(ctx, world, view);
+}
 
-// Debug handle for play-testing (used by the maker's own screenshot and
-// interaction scripts): read-only access to the live world.
-window.__tumbleworks = {
-  world: () => world,
-  ui: () => ui,
-  version: 'tumbleworks-fresh-1',
-};
+// ---------------------------------------------------------------- boot
 
-if (shot) runShot(shot);
-else runGame();
+view.scene = loadScene(world, currentSceneId);
+selectTool('grab');
+refreshChallengeButtons();
+document.getElementById('gravity-val').textContent = '1.0×';
+document.getElementById('wind-val').textContent = '0';
+
+window.__tumbleworks = { world, view, input, sounds, loadScene, loadChallenge };
+window.__shotReady = false;
+
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+if (shot) {
+  // Staged shots run synchronously: build, step, render, signal ready.
+  runShot(world, shot, {
+    renderOnce,
+    setScene(scene) {
+      view.scene = scene;
+      view.challenge = null;
+      currentSceneId = scene.id;
+      refreshChallengeButtons();
+    },
+    setChallenge(challenge) {
+      view.challenge = challenge;
+      view.scene = null;
+      challengeWon = false;
+      refreshChallengeButtons();
+    },
+  });
+} else {
+  requestAnimationFrame(frame);
+}

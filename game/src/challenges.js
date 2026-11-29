@@ -1,109 +1,148 @@
-// Challenges: little goals inside the sandbox, each with a setup, a win check
-// and a star rating. A challenge is won in the world step, never by a button.
-import { WORLD, CHALLENGES } from './config.js';
-import { spawnBody, showMessage, makeSpringInWorld } from './world.js';
+// Tumbleworks — the three challenges.
+// Each challenge is a goal layered over the sandbox: build something, break
+// something, or launch something, and earn stars for doing it efficiently.
 
-function plank(world, x, y, len, angle = 0) {
-  return spawnBody(world, { shape: 'box', x, y, w: len, h: 16, material: 'wood', angle });
-}
-function ball(world, x, y, r, material = 'rubber', isGold = false) {
-  return spawnBody(world, { shape: 'circle', x, y, r, material, isGold });
-}
-function box(world, x, y, w, h, material = 'wood') {
-  return spawnBody(world, { shape: 'box', x, y, w, h, material });
+import { GROUND_Y, KICKER } from './config.js';
+import { addBody, addGround, goldBall, isSettled, spawnBall, spawnWheel } from './world.js';
+import { makeBox, makeSpring } from './physics.js';
+import { buildBridgeCliffs } from './scenes.js';
+
+// Stars from parts used against par: at par or under is three stars,
+// a few over is two, anything more is one.
+function starsFor(parts, par) {
+  if (parts <= par) return 3;
+  if (parts <= par + 3) return 2;
+  return 1;
 }
 
-export function startChallenge(world, id) {
-  const def = CHALLENGES.find((c) => c.id === id);
-  if (!def) return null;
-  // Fresh lot, then the challenge's own setup.
-  world.bodies = world.bodies.filter((b) => b.static);
-  world.springs = [];
-  world.particles = [];
-  world.grab = null;
-  world.undoStack = [];
-  const challenge = { id, def, startedAt: world.time, partsUsed: 0, bombsUsed: 0, won: false, stars: 0, done: false };
-  const groundY = WORLD.groundY;
-  if (id === 'bridge') {
-    const cliffL = spawnBody(world, { shape: 'box', x: 300, y: groundY - 40, w: 600, h: 160, static: true, material: 'stone' });
-    cliffL.color = '#6b7a63'; cliffL.edge = '#4c5847';
-    const cliffR = spawnBody(world, { shape: 'box', x: 1300, y: groundY - 40, w: 600, h: 160, static: true, material: 'stone' });
-    cliffR.color = '#6b7a63'; cliffR.edge = '#4c5847';
-    // The golden ball waits on the left cliff; the green zone is painted on the right.
-    ball(world, 200, groundY - 200, 26, 'gold', true);
-    challenge.goal = { x: 1180, y: groundY - 260, w: 240, h: 200 };
-  } else if (id === 'tower') {
-    const platform = spawnBody(world, { shape: 'box', x: 800, y: groundY - 20, w: 420, h: 40, static: true, material: 'stone' });
-    platform.color = '#6b7a63'; platform.edge = '#4c5847';
-    for (let row = 0; row < 5; row++) {
-      for (let i = 0; i < 2; i++) {
-        box(world, 730 + i * 140, groundY - 62 - row * 62, 130, 58, row % 2 ? 'stone' : 'wood');
+// A rover: a wooden chassis on two motor wheels, linked by axle springs.
+// The chassis sits just clear of the wheel tops — if it overlapped the
+// wheels, the contact solver and the axle links would fight each other
+// every step and tear the rover apart.
+export function buildRover(world, cx, motorSpeed) {
+  const chassis = addBody(world, makeBox(cx, GROUND_Y - 54, 96, 24, {
+    material: 'wood', tag: 'rover',
+  }));
+  const wheelL = spawnWheel(world, cx - 30, GROUND_Y - 20, { motor: motorSpeed, tag: 'rover-wheel' });
+  const wheelR = spawnWheel(world, cx + 30, GROUND_Y - 20, { motor: motorSpeed, tag: 'rover-wheel' });
+  for (const [wheel, lx] of [[wheelL, -26], [wheelR, 26]]) {
+    world.springs.push(makeSpring(chassis, wheel, lx, 10, 0, 0, {
+      stiff: 2400, damp: 0.4, breakForce: 400000,
+    }));
+  }
+  return chassis;
+}
+
+function buildGap(world) {
+  buildBridgeCliffs(world);
+  // No planks: the player builds the bridge. The gold ball waits on the
+  // left cliff and the goal zone glows on the right one.
+  spawnBall(world, 150, GROUND_Y - 152, {
+    r: 18, material: 'gold', density: 1.0, isGold: true, tag: 'gold',
+  });
+}
+
+function buildTopple(world) {
+  addGround(world, -80, 1360, GROUND_Y, 'ground');
+  // A tall tower of crates and stone blocks.
+  for (let row = 0; row < 7; row++) {
+    const y = GROUND_Y - 20 - row * 40;
+    addBody(world, makeBox(640 + (row % 2 === 0 ? 0 : 4), y, 62, 40, {
+      material: row % 2 === 0 ? 'wood' : 'stone',
+      tag: row === 0 ? 'tower-base' : 'tower',
+    }));
+  }
+  spawnBall(world, 640, GROUND_Y - 300, { r: 20, material: 'metal', tag: 'capstone' });
+}
+
+function buildLaunch(world) {
+  addGround(world, -80, 1360, GROUND_Y, 'ground');
+  // The kicker ramp and a rover ready to roll.
+  addBody(world, makeBox(KICKER.cx, KICKER.cy, 320, 14, {
+    static: true, angle: KICKER.angle, material: 'wood', tag: 'kicker',
+  }));
+  buildRover(world, 560, 9);
+  // A finish pole at the far end of the track.
+  addBody(world, makeBox(1180, GROUND_Y - 70, 8, 140, {
+    static: true, material: 'metal', color: '#e8e8e8', edge: '#888888', tag: 'flagpole',
+  }));
+}
+
+export const CHALLENGES = [
+  {
+    id: 'bridge-gap',
+    name: 'Bridge the Gap',
+    blurb: 'Span the gap with planks and roll the gold ball to the goal.',
+    par: 6,
+    goal: { x: 1000, y: GROUND_Y - 118, w: 280, h: 118 },
+    build: buildGap,
+    check(world) {
+      const ball = goldBall(world);
+      if (!ball) return { done: false, stars: 0, text: 'The gold ball is gone!' };
+      const inGoal = ball.x > 1000 && ball.x < 1280 && ball.y > GROUND_Y - 160 && ball.y < GROUND_Y;
+      if (inGoal && isSettled(ball)) {
+        return {
+          done: true,
+          stars: starsFor(world.partsUsed, 6),
+          text: `Goal! Parts used: ${world.partsUsed} (par 6)`,
+        };
       }
-    }
-    challenge.goal = { x: 590, y: groundY - 60, w: 420, h: 40 }; // the platform itself
-    challenge.target = 8; // blocks to knock off
-  } else if (id === 'rover') {
-    const ramp = spawnBody(world, { shape: 'box', x: 380, y: groundY - 70, w: 380, h: 26, static: true, material: 'wood', angle: -0.4 });
-    ramp.color = '#a8763e'; ramp.edge = '#7d5426';
-    // A starter chassis and two motor wheels are already on the lot; add more parts.
-    const chassis = plank(world, 700, groundY - 170, 170, 0);
-    const w1 = spawnBody(world, { shape: 'circle', x: 645, y: groundY - 110, r: 30, material: 'rubber', motor: 7 });
-    const w2 = spawnBody(world, { shape: 'circle', x: 765, y: groundY - 110, r: 30, material: 'rubber', motor: 7 });
-    if (chassis && w1) makeSpringInWorld(world, chassis, w1, -55, 0, 0, 0, { stiff: 900, breakForce: 90000 });
-    if (chassis && w2) makeSpringInWorld(world, chassis, w2, 55, 0, 0, 0, { stiff: 900, breakForce: 90000 });
-    challenge.goal = { x: 1380, y: groundY - 260, w: 160, h: 200 };
-  }
-  challenge.partsUsed = 0; // the setup's own parts do not count against the player
-  world.challenge = challenge;
-  showMessage(world, `${def.name} — ${def.blurb}`, 5);
+      return { done: false, stars: 0, text: `Get the gold ball to the goal. Parts used: ${world.partsUsed} (par 6)` };
+    },
+  },
+  {
+    id: 'topple-tower',
+    name: 'Topple the Tower',
+    blurb: 'Knock the tower flat with bombs and balls. Fewer parts, more stars.',
+    par: 4,
+    goal: null,
+    build: buildTopple,
+    check(world) {
+      const tower = world.bodies.filter((b) => b.tag === 'tower' || b.tag === 'tower-base' || b.tag === 'capstone');
+      if (tower.length === 0) return { done: false, stars: 0, text: 'The tower is gone!' };
+      const flat = tower.filter((b) => b.y > GROUND_Y - 70 || Math.abs(((b.angle % Math.PI) + Math.PI) % Math.PI) > 0.6);
+      if (flat.length >= tower.length - 1 && world.time > 2) {
+        return {
+          done: true,
+          stars: starsFor(world.partsUsed, 4),
+          text: `Tower down! Parts used: ${world.partsUsed} (par 4)`,
+        };
+      }
+      return { done: false, stars: 0, text: `Topple the tower. Parts used: ${world.partsUsed} (par 4)` };
+    },
+  },
+  {
+    id: 'launch-rover',
+    name: 'Launch the Rover',
+    blurb: 'Get the rover over the kicker and past the flag.',
+    par: 3,
+    goal: { x: 1080, y: GROUND_Y - 200, w: 200, h: 200 },
+    build: buildLaunch,
+    check(world) {
+      const rover = world.bodies.find((b) => b.tag === 'rover');
+      if (!rover) return { done: false, stars: 0, text: 'The rover is gone!' };
+      if (rover.x > 1080) {
+        return {
+          done: true,
+          stars: starsFor(world.partsUsed, 3),
+          text: `Launched! Parts used: ${world.partsUsed} (par 3)`,
+        };
+      }
+      return { done: false, stars: 0, text: `Drive the rover past the flag. Parts used: ${world.partsUsed} (par 3)` };
+    },
+  },
+];
+
+export function loadChallenge(world, id) {
+  const challenge = CHALLENGES.find((c) => c.id === id) || CHALLENGES[0];
+  world.bodies = [];
+  world.springs = [];
+  world.pins = [];
+  world.particles = [];
+  world.blasts = [];
+  world.undoStack = [];
+  world.partsUsed = 0;
+  world.time = 0;
+  challenge.build(world);
   return challenge;
-}
-
-export function stopChallenge(world) {
-  world.challenge = null;
-}
-
-function starsFor(challenge, timeTaken) {
-  let stars = 1;
-  if (challenge.partsUsed <= challenge.def.par) stars++;
-  if (timeTaken <= challenge.def.timePar) stars++;
-  return stars;
-}
-
-export function checkChallenge(world) {
-  const c = world.challenge;
-  if (!c || c.won) return;
-  const elapsed = world.time - c.startedAt;
-  if (c.id === 'bridge') {
-    const gold = world.bodies.find((b) => b.isGold);
-    if (gold && gold.x > c.goal.x && gold.x < c.goal.x + c.goal.w && gold.y > c.goal.y && gold.y < c.goal.y + c.goal.h) {
-      winChallenge(world, c, elapsed);
-    }
-  } else if (c.id === 'rover') {
-    // Any rover part reaching the flag zone counts.
-    const arrived = world.bodies.some((b) => !b.static && b.x > c.goal.x && b.x < c.goal.x + c.goal.w && b.y > c.goal.y && b.y < c.goal.y + c.goal.h);
-    if (arrived) winChallenge(world, c, elapsed);
-  } else if (c.id === 'tower') {
-    const platform = c.goal;
-    let off = 0;
-    for (const b of world.bodies) {
-      if (b.static || b.isSand) continue;
-      if (b.y < WORLD.groundY - 40 && (b.x < platform.x || b.x > platform.x + platform.w)) off++;
-    }
-    if (off >= c.target) winChallenge(world, c, elapsed);
-  }
-}
-
-function winChallenge(world, c, elapsed) {
-  c.won = true;
-  c.stars = starsFor(c, elapsed);
-  c.done = true;
-  showMessage(world, `Challenge complete! ${'★'.repeat(c.stars)}${'☆'.repeat(3 - c.stars)} — ${Math.round(elapsed)}s, ${c.partsUsed} parts used.`, 6);
-}
-
-// The tower challenge counts bombs: only three are allowed.
-export function challengeBombsLeft(world) {
-  const c = world.challenge;
-  if (!c || c.id !== 'tower') return Infinity;
-  return Math.max(0, 3 - c.bombsUsed);
 }
